@@ -1,8 +1,9 @@
-/backend/venv/
-/__pycache__/
-/*.db
-/*.sql
-/uploads/
-/.gemini/
-.env
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.db
+*.sql
 *.log
+.env
+.DS_Store
