@@ -1,0 +1,13 @@
+[0;1;31m×[0m drivegpt-backend.service - DriveGPT Main Backend
+     Loaded: loaded (]8;;file://yookassa-api/etc/systemd/system/drivegpt-backend.service/etc/systemd/system/drivegpt-backend.service]8;;; [0;1;32menabled[0m; preset: [0;1;32menabled[0m)
+     Active: [0;1;31mfailed[0m (Result: exit-code) since Tue 2026-04-14 12:59:57 UTC; 1min 20s ago
+   Duration: 1.499s
+    Process: 63423 ExecStart=/opt/drivegpt/backend/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 [0;1;31m(code=exited, status=1/FAILURE)[0m
+   Main PID: 63423 (code=exited, status=1/FAILURE)
+        CPU: 1.344s
+
+Apr 14 12:59:57 yookassa-api systemd[1]: drivegpt-backend.service: Scheduled restart job, restart counter is at 5.
+Apr 14 12:59:57 yookassa-api systemd[1]: [0;1;38;5;185m[0;1;39m[0;1;38;5;185mdrivegpt-backend.service: Start request repeated too quickly.[0m
+Apr 14 12:59:57 yookassa-api systemd[1]: [0;1;38;5;185m[0;1;39m[0;1;38;5;185mdrivegpt-backend.service: Failed with result 'exit-code'.[0m
+Apr 14 12:59:57 yookassa-api systemd[1]: [0;1;31m[0;1;39m[0;1;31mFailed to start drivegpt-backend.service - DriveGPT Main Backend.[0m
+Apr 14 12:59:57 yookassa-api systemd[1]: drivegpt-backend.service: Consumed 1.344s CPU time.

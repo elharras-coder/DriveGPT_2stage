@@ -1,0 +1,8 @@
+/backend/venv/
+/__pycache__/
+/*.db
+/*.sql
+/uploads/
+/.gemini/
+.env
+*.log

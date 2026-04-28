@@ -1,0 +1,12 @@
+[Unit]
+Description=DriveWheel AI Backend
+After=network.target
+
+[Service]
+User=root
+WorkingDirectory=/opt/drivegpt/wheel_fitting_api
+ExecStart=/opt/drivegpt/wheel_fitting_api/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

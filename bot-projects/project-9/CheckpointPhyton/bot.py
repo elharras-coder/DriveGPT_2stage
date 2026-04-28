@@ -1,0 +1,1398 @@
+import os
+import re
+import json
+import logging
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+import requests
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s:%(name)s:%(message)s",
+)
+log = logging.getLogger("bot")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
+INTERNAL_API_URL = os.getenv("INTERNAL_API_URL", "https://api.drivegpt.pro/internal").rstrip("/")
+PAYMENTS_API_URL = os.getenv("PAYMENTS_API_URL", "https://api.drivegpt.pro/payments").rstrip("/")
+
+PROJECT_ID = int(os.getenv("PROJECT_ID", "1"))
+PORT = int(os.getenv("PORT", "9002"))
+
+MAKE_WEBHOOK_URL = os.getenv("MAKE_WEBHOOK_URL", "").strip()
+
+UPLOAD_DIR = "/opt/drivegpt/uploads"
+PUBLIC_UPLOAD_BASE_URL = "https://api.drivegpt.pro/uploads"
+
+ASSETS_DIR = os.getenv("ASSETS_DIR", "assets")
+CAR_PROMPT_IMAGE = os.path.join(ASSETS_DIR, "Отправь фото авто.jpg")
+DISK_PROMPT_IMAGE = os.path.join(ASSETS_DIR, "Отправь фото диска.jpg")
+RESIZE_PROMPT_IMAGE = os.path.join(ASSETS_DIR, "Изменить размер диска.jpg")
+
+EXAMPLE_IMAGES = [
+    os.path.join(ASSETS_DIR, "Пример 1.jpg"),
+    os.path.join(ASSETS_DIR, "Пример 2.jpg"),
+    os.path.join(ASSETS_DIR, "Пример 3.jpg"),
+    os.path.join(ASSETS_DIR, "Пример 4.jpg"),
+    os.path.join(ASSETS_DIR, "Пример 5.jpg"),
+    os.path.join(ASSETS_DIR, "Пример 6.jpg"),
+]
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN / TELEGRAM_TOKEN not set")
+
+app = FastAPI()
+
+WAIT_CAR = "WAIT_CAR"
+WAIT_WHEEL = "WAIT_WHEEL"
+WAIT_CONFIRM = "WAIT_CONFIRM"
+WAIT_EMAIL = "WAIT_EMAIL"
+WAIT_RADIUS1 = "WAIT_RADIUS1"
+WAIT_RADIUS2 = "WAIT_RADIUS2"
+
+SESSIONS: Dict[int, Dict[str, Any]] = {}
+
+TARIFFS = {
+    "tariff_1": {
+        "amount": 399.0,
+        "generations_to_add": 1,
+        "label": "1 генерация",
+        "button": "1 генерация — 399₽",
+        "description": "1 генерация",
+    },
+    "tariff_3": {
+        "amount": 499.0,
+        "generations_to_add": 3,
+        "label": "3 генерации",
+        "button": "3 генерации — 499₽ 💎 TOP",
+        "description": "3 генерации",
+    },
+    "tariff_5": {
+        "amount": 599.0,
+        "generations_to_add": 5,
+        "label": "5 генераций",
+        "button": "5 генераций — 599₽",
+        "description": "5 генераций",
+    },
+    "tariff_10": {
+        "amount": 699.0,
+        "generations_to_add": 10,
+        "label": "10 генераций",
+        "button": "10 генераций — 699₽",
+        "description": "10 генераций",
+    },
+}
+
+SERVICES = {
+    "fit_disk_basic": {
+        "label": "Примерка диска",
+        "webhook": "https://hook.eu2.make.com/1iudvnqn16x9b9fpi61tdmac5n5yorck",
+    },
+    "resize_disk": {
+        "label": "Изменить размер диска",
+        "webhook": "https://hook.eu2.make.com/96mckxy0ophu1wc37cbutupndh197e2q",
+    },
+}
+
+BUTTON_LABELS = {
+    "fit_disk": "Примерка диска",
+    "resize_disk": "Изменить размер диска",
+    "examples": "Примеры",
+    "balance": "Узнать баланс",
+    "tarif": "Тарифы",
+    "help": "Поддержка",
+    "info": "Инфо",
+    "buy_tariffs": "Купить",
+    "buy_tariff_1": "Купить 1 генерацию",
+    "buy_tariff_3": "Купить 3 генерации",
+    "buy_tariff_5": "Купить 5 генераций",
+    "buy_tariff_10": "Купить 10 генераций",
+    "submit_generation": "Отправить загруженные",
+    "restart_generation": "Заполнить заново",
+    "fill_test_email": "Вставить тестовую почту",
+    "main_menu": "В главное меню",
+    "help_disk": "Неточная отрисовка дисков",
+    "help_car": "Неточная отрисовка автомобиля",
+}
+
+FIT_DISK_SERVICES = {"fit_disk_basic"}
+
+DOUBLE_PROMPT_IMAGE = os.path.join(ASSETS_DIR, "Двойной ракурс.jpg")
+
+TEXT_DOUBLE_PROMPT = (
+    "🤖 Выбрано: примерить диск.\n\n"
+    "🚗 Загрузи фото своего авто.\n\n"
+    "📷 Для точной идентификации авто рекомендуем сделать фото "
+    "с переднего угла. После примерки авто будет показано сбоку.\n\n"
+    "ℹ️ Обрати внимание: китайские и российские автомобили "
+    "нейросеть может отрисовать с неточностями."
+)
+
+TEXT_START = (
+    "🤖 Я - ИИ-редактор для внешнего вида твоего автомобиля.\n\n"
+    "Выбери, что ты хочешь сделать:"
+)
+
+TEXT_WELCOME_NEW = (
+    "🤖 Привет! Я – ИИ-редактор для внешнего вида твоего автомобиля.\n\n"
+    "💎 Дарим тебе в подарок 1 бесплатную генерацию на любой вид услуги! 💎\n\n"
+    "Хочешь увидеть примеры работ?"
+)
+
+TEXT_USLUGI = (
+    "🤖 Я - ИИ-редактор для внешнего вида твоего автомобиля.\n\n"
+    "Я могу:"
+)
+
+TEXT_FIT_SELECTED = (
+    "🚗 Загрузи фото своего авто.\n\n"
+    "📷 Для точной примерки дисков рекомендуем загружать четкое фото авто сбоку, "
+    "снятое в светлое время суток. Автомобиль должен занимать как можно больше места "
+    "в кадре, чтобы по бокам было меньше пустого пространства. Итоговое фото будет в таком же ракурсе"
+)
+
+TEXT_DISK_PROMPT = (
+    "🛞 Пришли свое фото диска для примерки в ответном сообщении.\n\n"
+    "📷 Фото должно содержать только диск или колесо в сборе с шиной. Желательно, "
+    "чтобы в кадре не было элементов автомобиля (арки, крылья, двери и т.д.), других машин, "
+    "бликов, отражений и лишнего фона — всё это может повлиять на точность генерации."
+)
+
+TEXT_RESIZE_PROMPT = (
+    "🛞 Загрузи фото диска.\n\n"
+    "📷 Фото должно быть четким. После этого укажи текущий размер, а затем желаемый размер диска."
+)
+
+TEXT_RADIUS1_PROMPT = (
+    "Укажи текущий размер диска на исходном фото цифрой.\n\n"
+    "Например: 15, 16, 18, 20"
+)
+
+TEXT_RADIUS2_PROMPT = (
+    "Укажи желаемый размер диска цифрой.\n\n"
+    "Например: 18, 19, 20, 21"
+)
+
+TEXT_CONFIRM = (
+    "Ты успешно добавил диск 👍\n\n"
+    "Отправляя на генерацию, вы принимаете условия:\n"
+    "https://telegra.ph/Usloviya-10-07-9\n\n"
+    "ℹ️ 1 диск = 1 генерация\n\n"
+    "✅ Отправить на генерацию или заполнить заявку заново?"
+)
+
+TEXT_AFTER_SEND = (
+    "🤖 Фото получено! Начинаю его обработку, обычно это занимает до 5 минут. "
+    "В редких случаях генерация может занять до 10-15 минут. "
+    "Как только фото будет готово - пришлю тебе уведомление.\n\n"
+    "Пока идет генерация ты можешь отправить еще 👇"
+)
+
+TEXT_TARIF = (
+    "🤖 Пакеты можно использовать под разные виды генераций.\n\n"
+    "Генерации производятся через ИИ (нейросеть). Иногда полученный результат "
+    "может немного отличаться от оригинала.\n\n"
+    "🔥 Акция 🔥\n\n"
+    "✅ 1 генерация\n"
+    "399₽\n\n"
+    "✅ 3 генерации 💎 TOP-выбор 💎\n"
+    "499₽ (166₽ за 1 генерацию)\n\n"
+    "✅ 5 генераций\n"
+    "599₽ (119₽ за 1 генерацию)\n\n"
+    "✅ 10 генераций\n"
+    "699₽ (69₽ за 1 штуку)\n\n"
+    "Выбери вариант и начнем делать твое авто круче!\n\n"
+    "Совершая оплату, вы соглашаетесь с условиями Оферты:\n"
+    "https://carmeleon.ru/privacy.html"
+)
+
+TEXT_TARIF_PICK = "🤖 Выбери пакет 👇"
+
+TEXT_INFO = (
+    "Почта hotel-go@yandex.ru\n"
+    "Тел.: +79510998825"
+)
+
+TEXT_HELP = (
+    "🤖 Ты в поддержке бота.\n\n"
+    "Если вопрос связан с неточной отрисовкой дисков или авто - "
+    "вначале рекомендуем ознакомиться с материалами по кнопкам ниже ⬇️\n\n"
+    "Если возникли иные проблемы с ботом или оплатой - пишите\n"
+    "@help_drivegpt."
+)
+
+TEXT_HELP_DISK = (
+    "Неточная отрисовка диска?\n\n"
+    "📷 Фото должно содержать только диск или колесо в сборе с шиной. Не допускается "
+    "попадание в кадр других автомобилей или посторонних элементов (например, арок, "
+    "крыльев, дверей и т.д.), так как это может привести к некорректной генерации и "
+    "переносу лишних параметров автомобиля с фотографии диска.\n\n"
+    "ℹ️ 97% визуализаций дисков происходят точно. Для точной генерации рекомендуется "
+    "загружать фото только одного диска без видимых элементов автомобиля (арки, крылья и т.д.). "
+    "И еще момент: генерацию более вероятно будет точнее, если прислать фото диска на белом фоне "
+    "(для удаления фона можно воспользоваться сервисом https://picsart.com/ru/background-remover/)\n\n"
+    "• Нейросеть в редких случаях может внести незначительные изменения в дизайн диска "
+    "(немного изменить рисунок или количество спиц). Но это почти не влияет на общий вид авто "
+    "с новыми дисками. И мы это не считаем браком.\n\n"
+    "• В редких случаях (менее 3%) нейросеть может выдавать брак и отрисовать другие диски.\n\n"
+    "• Мы знаем и понимаем эти моменты, поэтому компенсируем (но только в платных генерациях) "
+    "в виде начисления дополнительных 10% к оплаченному тарифу. Если у вас был отрисован диск "
+    "с другим дизайном, то просто отправьте новую генерацию.\n\n"
+    "• Технические параметры дисков (диаметр, вылет) и шин (профиль, ширина) и авто "
+    "(например, занижение) могут не распознаваться системой и отрисоваться не точно как на "
+    "исходном фото. С данными технологиями нейросети вы сможете примерно понять, как тот или иной "
+    "диск будет смотреться на авто"
+)
+
+TEXT_HELP_CAR = (
+    "Неточная отрисовка автомобиля?\n\n"
+    "Дублируем рекомендации, которые вам отправлялись выше при загрузке фото:\n\n"
+    "📷 Для точной идентификации авто рекомендуем сделать четкое фото с переднего угла "
+    "(чтобы хорошо были видны перед и бок для идентификации типа кузова) в светлое время.\n\n"
+    "ℹ️ Благодаря уникальной комбинации нейросетей наша система безошибочно отрисовывает 98% "
+    "марок и моделей автомобилей. Фотография автомобиля с новыми дисками полностью генерируется "
+    "заново: это гарантирует идеальную интеграцию дисков в общий облик автомобиля. При этом могут "
+    "отсутствовать некоторые индивидуальные внешние элементы кузова с изначального авто.\n\n"
+    "• Система может иметь незначительные погрешности при определении поколения автомобиля, "
+    "рейлинга или точного оттенка цвета — но это практически не влияет на качество итоговой визуализации\n\n"
+    "• В редких случаях (менее 2%) с некоторыми моделями (преимущественно китайские авто, "
+    "японские до 2003 года, отдельные модели ВАЗ) система использует визуально схожий автомобиль "
+    "для демонстрации дисков (аналогичное авто по типу кузова, форме, цвету), т.к. нейросети имеют "
+    "американское происхождение\n\n"
+    "• Технические параметры дисков (диаметр, вылет) и шин (профиль, ширина) и авто "
+    "(например, занижение) могут не распознаваться системой и отрисоваться не точно как на "
+    "исходном фото. С данными технологиями нейросети вы сможете примерно понять, как тот или иной "
+    "диск будет смотреться на авто"
+)
+
+
+def ts() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def telegram_api_url(method: str) -> str:
+    return f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+
+
+def telegram_file_url(file_path: str) -> str:
+    return f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+
+
+def start_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⚙️ Примерка диска", "callback_data": "fit_disk"}],
+            [{"text": "📏 Изменить размер диска", "callback_data": "resize_disk"}],
+            [{"text": "📦 Примеры", "callback_data": "examples"}],
+            [{"text": "🔑 Узнать баланс", "callback_data": "balance"}],
+        ]
+    }
+
+
+def examples_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⚙️ Примерка диска", "callback_data": "fit_disk"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def welcome_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Да, покажи", "callback_data": "examples"}],
+            [{"text": "Нет, сразу к делу", "callback_data": "fit_disk"}],
+        ]
+    }
+
+
+def uslugi_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⚙️ Примерка диска", "callback_data": "fit_disk"}],
+            [{"text": "📏 Изменить размер диска", "callback_data": "resize_disk"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def tarif_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "💎 Купить", "callback_data": "buy_tariffs"}],
+            [{"text": "🔑 Узнать баланс", "callback_data": "balance"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def buy_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": TARIFFS["tariff_1"]["button"], "callback_data": "buy_tariff_1"}],
+            [{"text": TARIFFS["tariff_3"]["button"], "callback_data": "buy_tariff_3"}],
+            [{"text": TARIFFS["tariff_5"]["button"], "callback_data": "buy_tariff_5"}],
+            [{"text": TARIFFS["tariff_10"]["button"], "callback_data": "buy_tariff_10"}],
+            [{"text": "🔑 Узнать баланс", "callback_data": "balance"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def info_inline_keyboard() -> dict:
+    return {"inline_keyboard": [[{"text": "🏠 В главное меню", "callback_data": "main_menu"}]]}
+
+
+def help_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Неточная отрисовка дисков", "callback_data": "help_disk"}],
+            [{"text": "Неточная отрисовка автомобиля", "callback_data": "help_car"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def back_help_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⬅️ Назад", "callback_data": "help"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def prompt_back_inline_keyboard() -> dict:
+    return {"inline_keyboard": [[{"text": "🏠 В главное меню", "callback_data": "main_menu"}]]}
+
+
+def confirm_generation_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "✅ Отправить загруженные →", "callback_data": "submit_generation"}],
+            [{"text": "✖️ Заполнить заново", "callback_data": "restart_generation"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def after_send_inline_keyboard(service: str) -> dict:
+    callback_map = {
+        "fit_disk_basic": "fit_disk",
+        "resize_disk": "resize_disk",
+    }
+
+    callback_data = callback_map.get(service, "fit_disk")
+
+    return {
+        "inline_keyboard": [
+            [{"text": "🔥 Сделать еще генерацию", "callback_data": callback_data}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def email_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "📩 Вставить тестовую почту", "callback_data": "fill_test_email"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def payment_link_keyboard(payment_url: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "💳 Оплатить", "url": payment_url}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def low_balance_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "💎 Купить", "callback_data": "buy_tariffs"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def balance_inline_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "💎 Купить", "callback_data": "buy_tariffs"}],
+            [{"text": "🏠 В главное меню", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def safe_post_json(url: str, payload: dict, timeout: int = 10) -> Optional[dict]:
+    try:
+        resp = requests.post(url, json=payload, timeout=timeout)
+        log.info("POST %s -> %s | response=%s", url, resp.status_code, resp.text)
+        resp.raise_for_status()
+        if resp.text:
+            return resp.json()
+        return {"ok": True}
+    except Exception as e:
+        log.warning("POST JSON failed: %s | payload=%s | error=%s", url, payload, e)
+        return None
+
+
+def ensure_session(chat_id: int, from_user: dict) -> Dict[str, Any]:
+    if chat_id not in SESSIONS:
+        SESSIONS[chat_id] = {
+            "state": WAIT_CAR,
+            "user": {
+                "chat_id": chat_id,
+                "username": from_user.get("username", "") or "",
+                "first_name": from_user.get("first_name", "") or "",
+                "last_name": from_user.get("last_name", "") or "",
+                "registered_at": ts(),
+                "bot_user_id": None,
+                "is_new_user_session": False,
+            },
+            "draft": {
+                "car_url": None,
+                "disk_url": None,
+                "car_file_id": None,
+                "disk_file_id": None,
+                "radius1": None,
+                "radius2": None,
+                "source_kind": "car",
+            },
+            "payment": {
+                "selected_tariff_id": None,
+                "email": None,
+                "payment_id": None,
+                "payment_url": None,
+            },
+            "service": None,
+            "submit_in_progress": False,
+        }
+    return SESSIONS[chat_id]
+
+
+def reset_draft(session: Dict[str, Any]) -> None:
+    session["draft"] = {
+        "car_url": None,
+        "disk_url": None,
+        "car_file_id": None,
+        "disk_file_id": None,
+        "radius1": None,
+        "radius2": None,
+        "source_kind": "car",
+    }
+
+
+def reset_payment(session: Dict[str, Any]) -> None:
+    session["payment"] = {
+        "selected_tariff_id": None,
+        "email": None,
+        "payment_id": None,
+        "payment_url": None,
+    }
+
+
+def sync_user(from_user: dict, chat_id: int, session: Optional[Dict[str, Any]] = None) -> Optional[dict]:
+    payload = {
+        "project_id": PROJECT_ID,
+        "telegram_id": str(chat_id),
+        "username": from_user.get("username"),
+        "first_name": from_user.get("first_name"),
+        "last_name": from_user.get("last_name"),
+    }
+    resp = safe_post_json(f"{INTERNAL_API_URL}/users", payload, timeout=5)
+
+    if session and resp and isinstance(resp, dict):
+        bot_user_id = resp.get("bot_user_id") or resp.get("user_id") or resp.get("id")
+        if bot_user_id is not None:
+            session["user"]["bot_user_id"] = bot_user_id
+            log.info("Resolved bot_user_id=%s for chat_id=%s", bot_user_id, chat_id)
+
+    return resp
+
+
+def log_message(
+    telegram_id: int,
+    text: Optional[str],
+    direction: str,
+    sent_by: str,
+    media_url: Optional[str] = None,
+) -> None:
+    payload = {
+        "project_id": PROJECT_ID,
+        "telegram_id": str(telegram_id),
+        "direction": direction,
+        "text": text,
+        "sent_by": sent_by,
+        "media_url": media_url,
+    }
+    safe_post_json(f"{INTERNAL_API_URL}/messages", payload, timeout=5)
+
+
+def create_request_log(telegram_id: int, car_photo_url: str, wheel_photo_url: str, cost: int = 1) -> None:
+    payload = {
+        "project_id": PROJECT_ID,
+        "telegram_id": str(telegram_id),
+        "car_photo_url": car_photo_url,
+        "wheel_photo_url": wheel_photo_url,
+        "cost": cost,
+    }
+    safe_post_json(f"{INTERNAL_API_URL}/requests", payload, timeout=5)
+
+
+def check_balance(telegram_id: int, cost: int = 1) -> Optional[dict]:
+    url = f"{INTERNAL_API_URL}/check-balance/{PROJECT_ID}/{telegram_id}"
+    try:
+        resp = requests.get(url, params={"cost": cost}, timeout=10)
+        log.info("GET %s -> %s | response=%s", resp.url, resp.status_code, resp.text)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        log.warning("Balance check failed: %s | error=%s", url, e)
+        return None
+
+
+def create_payment_link(telegram_id: int, amount: float, generations_to_add: int, description: str) -> Optional[dict]:
+    payload = {
+        "project_id": PROJECT_ID,
+        "telegram_id": str(telegram_id),
+        "amount": amount,
+        "description": description,
+        "generations_to_add": generations_to_add,
+    }
+    log.info("PAYMENT CREATE URL = %s", f"{PAYMENTS_API_URL}/create")
+    return safe_post_json(f"{PAYMENTS_API_URL}/create", payload, timeout=15)
+
+
+def save_file_to_public_uploads(file_bytes: bytes, filename: str) -> str:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    full_path = os.path.join(UPLOAD_DIR, filename)
+    with open(full_path, "wb") as f:
+        f.write(file_bytes)
+    os.chmod(full_path, 0o644)
+    public_url = f"{PUBLIC_UPLOAD_BASE_URL}/{filename}"
+    log.info("Saved file locally: %s -> %s", full_path, public_url)
+    return public_url
+
+
+def send_message(chat_id: int, text: str, reply_markup: Optional[dict] = None) -> Optional[dict]:
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "link_preview_options": {"is_disabled": True},
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    try:
+        resp = requests.post(telegram_api_url("sendMessage"), json=payload, timeout=15)
+        log.info("sendMessage -> %s | response=%s", resp.status_code, resp.text)
+        resp.raise_for_status()
+        data = resp.json()
+        log_message(chat_id, text, "out", "bot")
+        return data
+    except Exception as e:
+        log.error("send_message failed: %s", e)
+        return None
+
+
+def send_media_group(chat_id: int, media: list[dict]) -> Optional[dict]:
+    data = {
+        "chat_id": str(chat_id),
+        "media": json.dumps(media, ensure_ascii=False),
+    }
+
+    try:
+        resp = requests.post(telegram_api_url("sendMediaGroup"), data=data, timeout=30)
+        log.info("sendMediaGroup -> %s | response=%s", resp.status_code, resp.text)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        log.error("send_media_group failed: %s", e)
+        return None
+
+
+def send_local_photo(chat_id: int, path: str, caption: Optional[str] = None, reply_markup: Optional[dict] = None) -> Optional[dict]:
+    if not os.path.exists(path):
+        log.warning("Local photo not found: %s", path)
+        return None
+
+    data = {"chat_id": str(chat_id)}
+    if caption:
+        data["caption"] = caption
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+
+    try:
+        with open(path, "rb") as f:
+            files = {"photo": f}
+            resp = requests.post(telegram_api_url("sendPhoto"), data=data, files=files, timeout=30)
+        log.info("sendPhoto(local) -> %s | response=%s", resp.status_code, resp.text)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        log.error("send_local_photo failed: %s", e)
+        return None
+
+
+def send_existing_photo(chat_id: int, photo: str, caption: Optional[str] = None, reply_markup: Optional[dict] = None) -> Optional[dict]:
+    data = {"chat_id": str(chat_id), "photo": photo}
+    if caption:
+        data["caption"] = caption
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+
+    try:
+        resp = requests.post(telegram_api_url("sendPhoto"), data=data, timeout=30)
+        log.info("sendPhoto(existing) -> %s | response=%s", resp.status_code, resp.text)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        log.error("send_existing_photo failed: %s", e)
+        return None
+
+
+def answer_callback_query(callback_query_id: str) -> None:
+    try:
+        requests.post(
+            telegram_api_url("answerCallbackQuery"),
+            json={"callback_query_id": callback_query_id},
+            timeout=10,
+        )
+    except Exception as e:
+        log.warning("answerCallbackQuery failed: %s", e)
+
+
+def get_file_path(file_id: str) -> str:
+    resp = requests.get(telegram_api_url("getFile"), params={"file_id": file_id}, timeout=15)
+    log.info("getFile -> %s | response=%s", resp.status_code, resp.text)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"getFile failed: {data}")
+    return data["result"]["file_path"]
+
+
+def download_telegram_file(file_id: str) -> tuple[bytes, str]:
+    file_path = get_file_path(file_id)
+    file_url = telegram_file_url(file_path)
+    resp = requests.get(file_url, timeout=30)
+    log.info(
+        "download telegram file -> %s | content-type=%s | bytes=%s",
+        resp.status_code,
+        resp.headers.get("Content-Type"),
+        len(resp.content),
+    )
+    resp.raise_for_status()
+    content_type = resp.headers.get("Content-Type", "application/octet-stream")
+    return resp.content, content_type
+
+
+def send_to_make_formdata(fields: dict, webhook_url: str) -> dict:
+    try:
+        resp = requests.post(webhook_url, data=fields, timeout=20)
+        log.info("MAKE POST %s -> %s | response=%s", webhook_url, resp.status_code, resp.text)
+        return {
+            "ok": resp.ok,
+            "status": resp.status_code,
+            "text": resp.text,
+        }
+    except Exception as e:
+        log.exception("MAKE POST failed")
+        return {"ok": False, "error": str(e)}
+
+
+def is_valid_email(email: str) -> bool:
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()))
+
+
+def is_new_user_session(session: Dict[str, Any]) -> bool:
+    return bool(session["user"].get("is_new_user_session"))
+
+
+def is_valid_radius(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{2}", (value or "").strip()))
+
+
+def get_service_webhook(service: str) -> Optional[str]:
+    if service in SERVICES:
+        return SERVICES[service]["webhook"]
+    if MAKE_WEBHOOK_URL:
+        return MAKE_WEBHOOK_URL
+    return None
+
+
+def show_main_menu(chat_id: int) -> None:
+    send_message(chat_id, TEXT_START, reply_markup=start_inline_keyboard())
+
+
+def show_welcome_new(chat_id: int) -> None:
+    send_message(chat_id, TEXT_WELCOME_NEW, reply_markup=welcome_inline_keyboard())
+
+
+def show_uslugi(chat_id: int) -> None:
+    send_message(chat_id, TEXT_USLUGI, reply_markup=uslugi_inline_keyboard())
+
+
+def show_tarif(chat_id: int) -> None:
+    send_message(chat_id, TEXT_TARIF, reply_markup=tarif_inline_keyboard())
+
+
+def show_info(chat_id: int) -> None:
+    send_message(chat_id, TEXT_INFO, reply_markup=info_inline_keyboard())
+
+
+def show_help(chat_id: int) -> None:
+    send_message(chat_id, TEXT_HELP, reply_markup=help_inline_keyboard())
+
+
+def show_help_disk(chat_id: int) -> None:
+    send_message(chat_id, TEXT_HELP_DISK, reply_markup=back_help_inline_keyboard())
+
+
+def show_help_car(chat_id: int) -> None:
+    send_message(chat_id, TEXT_HELP_CAR, reply_markup=back_help_inline_keyboard())
+
+
+def show_examples_placeholder(chat_id: int) -> None:
+    sent_any = False
+    for image_path in EXAMPLE_IMAGES:
+        if os.path.exists(image_path):
+            result = send_local_photo(chat_id, image_path)
+            if result:
+                sent_any = True
+        else:
+            log.warning("Example image not found: %s", image_path)
+
+    if sent_any:
+        send_message(chat_id, "Вот несколько примеров работ 👆", reply_markup=examples_inline_keyboard())
+    else:
+        send_message(chat_id, "Примеры пока не загружены.", reply_markup=examples_inline_keyboard())
+
+
+def show_balance_result(chat_id: int, balance_info: Optional[dict]) -> None:
+    if not balance_info:
+        send_message(
+            chat_id,
+            "Не удалось получить баланс. Попробуй ещё раз чуть позже.",
+            reply_markup=balance_inline_keyboard(),
+        )
+        return
+
+    value = (
+        balance_info.get("balance")
+        or balance_info.get("generations_balance")
+        or balance_info.get("current_balance")
+        or 0
+    )
+
+    send_message(chat_id, f"🔑 Текущий баланс: {value}", reply_markup=balance_inline_keyboard())
+
+
+def ask_for_email(chat_id: int, tariff_label: str, amount: float, generations_to_add: int) -> None:
+    send_message(
+        chat_id,
+        f"Выбран тариф:\n{tariff_label} — {int(amount)}₽\n"
+        f"Генераций будет начислено: {generations_to_add}\n\n"
+        "Для получения чека необходимо будет ввести почту ниже.\n"
+        "Для простоты можете воспользоваться нашей:\n\n"
+        "➡️ mail_test@gmail.com ⬅️\n"
+        "➡️ mail_test@gmail.com ⬅️\n"
+        "➡️ mail_test@gmail.com ⬅️\n\n"
+        "Введите email для формирования ссылки на оплату.",
+        reply_markup=email_inline_keyboard(),
+    )
+
+
+def show_payment_link(chat_id: int, payment_url: str, tariff_label: str) -> None:
+    payment_msg = (
+        f"Отлично! Ссылка на оплату для тарифа «{tariff_label}» готова.\n\n"
+        f"Ссылка:\n{payment_url}"
+    )
+    send_message(chat_id, payment_msg, reply_markup=payment_link_keyboard(payment_url))
+
+
+def show_fit_disk_prompt(chat_id: int) -> None:
+    send_local_photo(chat_id, DOUBLE_PROMPT_IMAGE)
+    send_message(chat_id, TEXT_DOUBLE_PROMPT, reply_markup=prompt_back_inline_keyboard())
+
+
+def show_disk_prompt(chat_id: int) -> None:
+    send_local_photo(chat_id, DISK_PROMPT_IMAGE)
+    send_message(chat_id, TEXT_DISK_PROMPT, reply_markup=prompt_back_inline_keyboard())
+
+
+def show_resize_prompt(chat_id: int) -> None:
+    send_local_photo(chat_id, RESIZE_PROMPT_IMAGE)
+    send_message(chat_id, TEXT_RESIZE_PROMPT, reply_markup=prompt_back_inline_keyboard())
+
+
+def show_buy_tariffs(chat_id: int) -> None:
+    send_message(chat_id, TEXT_TARIF_PICK, reply_markup=buy_inline_keyboard())
+
+
+def service_start(chat_id: int, service: str) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session:
+        return
+
+    session["service"] = service
+    session["state"] = WAIT_CAR
+    reset_draft(session)
+
+    if service == "fit_disk_basic":
+        show_fit_disk_prompt(chat_id)
+    elif service == "resize_disk":
+        session["draft"]["source_kind"] = "disk"
+        show_resize_prompt(chat_id)
+    else:
+        show_main_menu(chat_id)
+
+
+def handle_car_photo(chat_id: int, from_user: dict, file_id: str) -> None:
+    session = ensure_session(chat_id, from_user)
+    service = session.get("service") or "fit_disk_basic"
+
+    file_bytes, _ = download_telegram_file(file_id)
+
+    kind = "disk" if service == "resize_disk" else "car"
+    filename = f"{chat_id}_{kind}_{int(datetime.now().timestamp())}.jpg"
+    uploaded_url = save_file_to_public_uploads(file_bytes, filename)
+
+    session["draft"]["car_url"] = uploaded_url
+    session["draft"]["car_file_id"] = file_id
+    log_message(chat_id, None, "in", "user", media_url=uploaded_url)
+
+    if service == "fit_disk_basic":
+        session["state"] = WAIT_WHEEL
+        show_disk_prompt(chat_id)
+        return
+
+    if service == "resize_disk":
+        session["state"] = WAIT_RADIUS1
+        send_message(chat_id, TEXT_RADIUS1_PROMPT, reply_markup=prompt_back_inline_keyboard())
+        return
+
+    session["state"] = WAIT_WHEEL
+    show_disk_prompt(chat_id)
+
+
+def handle_wheel_photo(chat_id: int, from_user: dict, file_id: str) -> None:
+    session = ensure_session(chat_id, from_user)
+
+    file_bytes, _ = download_telegram_file(file_id)
+    filename = f"{chat_id}_disk_{int(datetime.now().timestamp())}.jpg"
+    uploaded_url = save_file_to_public_uploads(file_bytes, filename)
+
+    session["draft"]["disk_url"] = uploaded_url
+    session["draft"]["disk_file_id"] = file_id
+    session["state"] = WAIT_CONFIRM
+    log_message(chat_id, None, "in", "user", media_url=uploaded_url)
+
+    send_message(chat_id, "Анализируем данные...⚙️")
+
+    draft = session["draft"]
+    media = []
+    if draft.get("car_file_id"):
+        media.append({
+            "type": "photo",
+            "media": draft["car_file_id"],
+            "caption": "📷 Фото авто\n🛞 Фото диска ниже",
+        })
+    if draft.get("disk_file_id"):
+        media.append({
+            "type": "photo",
+            "media": draft["disk_file_id"],
+        })
+
+    if media:
+        send_media_group(chat_id, media)
+
+    send_message(chat_id, TEXT_CONFIRM, reply_markup=confirm_generation_inline_keyboard())
+
+
+def finish_resize_confirm(chat_id: int) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session:
+        return
+
+    session["state"] = WAIT_CONFIRM
+    send_message(chat_id, "Анализируем данные...⚙️")
+
+    source_file = session["draft"].get("car_file_id")
+    radius1 = session["draft"].get("radius1")
+    radius2 = session["draft"].get("radius2")
+
+    if source_file:
+        send_existing_photo(
+            chat_id,
+            source_file,
+            caption=f"📷 Фото диска\n📏 Исходный размер: R{radius1}\n📏 Желаемый размер: R{radius2}",
+        )
+
+    send_message(
+        chat_id,
+        f"Ты успешно добавил фото диска, а также указал текущий размер R{radius1} и желаемый R{radius2} 👍\n\n"
+        "Отправляя на генерацию, вы принимаете условия:\n"
+        "https://telegra.ph/Usloviya-10-07-9\n\n"
+        "ℹ️ 1 изменение размера = 1 генерация\n\n"
+        "✅ Отправить на генерацию или заполнить заявку заново?",
+        reply_markup=confirm_generation_inline_keyboard(),
+    )
+
+
+def handle_confirm_yes(chat_id: int, callback_message: Optional[dict] = None) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session:
+        send_message(chat_id, "Сессия не найдена. Нажми /start")
+        return
+
+    service = session.get("service") or "fit_disk_basic"
+    log.info("Using service: %s", service)
+
+    if session.get("submit_in_progress"):
+        log.info("Submit ignored: already in progress for chat_id=%s", chat_id)
+        return
+
+    session["submit_in_progress"] = True
+
+    try:
+        if callback_message and callback_message.get("message_id"):
+            try:
+                requests.post(
+                    telegram_api_url("editMessageReplyMarkup"),
+                    json={
+                        "chat_id": chat_id,
+                        "message_id": callback_message["message_id"],
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                    timeout=10,
+                )
+            except Exception as e:
+                log.warning("Failed to clear confirm keyboard: %s", e)
+
+        balance_info = check_balance(chat_id, cost=1)
+        if not balance_info:
+            send_message(
+                chat_id,
+                "Не удалось проверить баланс. Попробуй ещё раз чуть позже.",
+                reply_markup=low_balance_inline_keyboard(),
+            )
+            return
+
+        current_balance = (
+            balance_info.get("balance")
+            or balance_info.get("generations_balance")
+            or balance_info.get("current_balance")
+            or 0
+        )
+        try:
+            current_balance_value = float(current_balance)
+        except Exception:
+            current_balance_value = 0.0
+
+        if current_balance_value <= 0:
+            send_message(
+                chat_id,
+                f"💎Твое количество генераций: {current_balance}💎\n\n"
+                "Пожалуйста, пополни счет.\n\n"
+                "🎁 Успей воспользоваться акцией: купи 5 генераций с выгодой 67%.",
+                reply_markup=low_balance_inline_keyboard(),
+            )
+            return
+
+        user = session["user"]
+        draft = session["draft"]
+        photo_url = draft.get("car_url")
+        if not photo_url:
+            send_message(chat_id, "Не хватает данных заявки. Нажми /start и попробуй заново.")
+            return
+
+        send_message(chat_id, TEXT_AFTER_SEND, reply_markup=after_send_inline_keyboard(service))
+
+        wheel_log_value = draft.get("disk_url", "")
+        create_request_log(chat_id, photo_url, str(wheel_log_value), cost=1)
+
+        webhook_url = get_service_webhook(service)
+        if not webhook_url:
+            send_message(chat_id, "❌ Не удалось определить тип услуги. Напиши /start")
+            return
+
+        fields = {
+            "chat_id": str(user["chat_id"]),
+            "photo": photo_url,
+            "username": user["username"] or "",
+            "service": service,
+        }
+
+        if service in FIT_DISK_SERVICES:
+            fields["disk"] = draft.get("disk_url", "")
+        elif service == "resize_disk":
+            fields["radius1"] = draft.get("radius1", "")
+            fields["radius2"] = draft.get("radius2", "")
+        else:
+            fields["disk"] = draft.get("disk_url", "")
+
+        make_result = send_to_make_formdata(fields, webhook_url)
+
+        if make_result.get("ok"):
+            send_message(chat_id, "✅ Заявка отправлена.")
+        else:
+            send_message(chat_id, "❌ Не удалось отправить заявку.\n\n")
+
+        session["state"] = WAIT_CAR
+        reset_draft(session)
+
+    finally:
+        session["submit_in_progress"] = False
+
+
+def handle_confirm_no(chat_id: int) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session:
+        send_message(chat_id, "Сессия не найдена. Нажми /start")
+        return
+
+    service = session.get("service") or "fit_disk_basic"
+    reset_draft(session)
+    service_start(chat_id, service)
+
+
+def begin_payment_flow(chat_id: int, tariff_id: str) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session or tariff_id not in TARIFFS:
+        send_message(chat_id, "Не удалось определить тариф.")
+        return
+
+    tariff = TARIFFS[tariff_id]
+    session["payment"]["selected_tariff_id"] = tariff_id
+    session["payment"]["email"] = None
+    session["state"] = WAIT_EMAIL
+
+    ask_for_email(
+        chat_id,
+        tariff_label=tariff["label"],
+        amount=tariff["amount"],
+        generations_to_add=tariff["generations_to_add"],
+    )
+
+
+def handle_email_input(chat_id: int, email: str) -> None:
+    session = SESSIONS.get(chat_id)
+    if not session:
+        send_message(chat_id, "Сессия не найдена. Нажми /start")
+        return
+
+    if not is_valid_email(email):
+        send_message(
+            chat_id,
+            "Пожалуйста, введи корректный email.\n\nПример: example@mail.ru",
+            reply_markup=email_inline_keyboard(),
+        )
+        return
+
+    tariff_id = session["payment"].get("selected_tariff_id")
+    if not tariff_id or tariff_id not in TARIFFS:
+        send_message(chat_id, "Не удалось определить выбранный тариф.")
+        session["state"] = WAIT_CAR
+        reset_payment(session)
+        return
+
+    tariff = TARIFFS[tariff_id]
+    session["payment"]["email"] = email
+
+    send_message(chat_id, "Формирую ссылку на оплату...")
+
+    payment_resp = create_payment_link(
+        telegram_id=chat_id,
+        amount=tariff["amount"],
+        generations_to_add=tariff["generations_to_add"],
+        description=tariff["description"],
+    )
+
+    if not payment_resp:
+        send_message(chat_id, "Сервис оплаты временно недоступен. Попробуй ещё раз чуть позже.")
+        session["state"] = WAIT_CAR
+        return
+
+    payment_url = payment_resp.get("payment_url")
+    payment_id = payment_resp.get("payment_id")
+
+    if not payment_url:
+        send_message(chat_id, f"Backend не вернул ссылку на оплату.\nОтвет: {payment_resp}")
+        session["state"] = WAIT_CAR
+        return
+
+    session["payment"]["payment_url"] = payment_url
+    session["payment"]["payment_id"] = payment_id
+    session["state"] = WAIT_CAR
+
+    show_payment_link(chat_id, payment_url=payment_url, tariff_label=tariff["label"])
+
+
+def process_callback(chat_id: int, data: str) -> Optional[str]:
+    session = SESSIONS.get(chat_id)
+
+    if data == "main_menu":
+        show_main_menu(chat_id)
+        return None
+
+    if data == "fit_disk":
+        service_start(chat_id, "fit_disk_basic")
+        return None
+
+    if data == "resize_disk":
+        service_start(chat_id, "resize_disk")
+        return None
+
+    if data == "examples":
+        show_examples_placeholder(chat_id)
+        return None
+
+    if data == "balance":
+        balance_info = check_balance(chat_id, cost=1)
+        show_balance_result(chat_id, balance_info)
+        return None
+
+    if data == "tarif":
+        show_tarif(chat_id)
+        return None
+
+    if data == "buy_tariffs":
+        show_buy_tariffs(chat_id)
+        return None
+
+    if data == "help":
+        show_help(chat_id)
+        return None
+
+    if data == "help_disk":
+        show_help_disk(chat_id)
+        return None
+
+    if data == "help_car":
+        show_help_car(chat_id)
+        return None
+
+    if data == "info":
+        show_info(chat_id)
+        return None
+
+    if data == "submit_generation":
+        return "submit_generation"
+
+    if data == "restart_generation":
+        handle_confirm_no(chat_id)
+        return None
+
+    if data == "fill_test_email":
+        if session and session["state"] == WAIT_EMAIL:
+            handle_email_input(chat_id, "mail_test@gmail.com")
+        return None
+
+    if data == "buy_tariff_1":
+        begin_payment_flow(chat_id, "tariff_1")
+        return None
+
+    if data == "buy_tariff_3":
+        begin_payment_flow(chat_id, "tariff_3")
+        return None
+
+    if data == "buy_tariff_5":
+        begin_payment_flow(chat_id, "tariff_5")
+        return None
+
+    if data == "buy_tariff_10":
+        begin_payment_flow(chat_id, "tariff_10")
+        return None
+
+    send_message(chat_id, "Неизвестное действие.")
+    return None
+
+
+@app.get("/")
+async def root():
+    return {"ok": True, "service": "drivegpt-telegram-bot"}
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.post("/webhook")
+@app.post("/webhook/")
+@app.post("/webhook1")
+@app.post("/webhook1/")
+@app.post(f"/webhook/{PROJECT_ID}")
+async def webhook(request: Request):
+    update = await request.json()
+    log.info("Incoming update: %s", update)
+
+    if "callback_query" in update:
+        callback = update["callback_query"]
+        answer_callback_query(callback["id"])
+        log.info("Received callback_query: %s", callback)
+
+        message = callback.get("message", {})
+        chat = message.get("chat", {})
+        chat_id = chat.get("id")
+        data = callback.get("data", "")
+
+        if chat_id:
+            button_text = BUTTON_LABELS.get(data, data)
+            log_message(
+                telegram_id=chat_id,
+                text=f"🔘 Кнопка: {button_text}",
+                direction="in",
+                sent_by="user",
+            )
+
+            result = process_callback(chat_id, data)
+            if result == "submit_generation":
+                handle_confirm_yes(chat_id, callback_message=message)
+
+        return {"ok": True}
+
+    if "message" not in update:
+        return {"ok": True}
+
+    message = update["message"]
+    chat_id = message["chat"]["id"]
+    from_user = message.get("from", {})
+    text = message.get("text", "")
+
+    session = ensure_session(chat_id, from_user)
+    state = session["state"]
+
+    if text == "/start":
+        resp = sync_user(from_user, chat_id, session=session)
+
+        is_new_user = False
+        balance_value = 0.0
+        if resp and isinstance(resp, dict):
+            is_new_user = bool(resp.get("is_new_user", False))
+            try:
+                balance_value = float(resp.get("balance", 0.0))
+            except Exception:
+                balance_value = 0.0
+
+        session["state"] = WAIT_CAR
+        reset_draft(session)
+        reset_payment(session)
+        session["user"]["is_new_user_session"] = is_new_user and balance_value <= 1.0
+
+        log_message(chat_id, text, "in", "user")
+
+        if session["user"]["is_new_user_session"]:
+            show_welcome_new(chat_id)
+            try:
+                requests.patch(
+                    f"{INTERNAL_API_URL}/user-status/{PROJECT_ID}/{chat_id}",
+                    json={"is_new_user": False},
+                    timeout=5,
+                )
+            except Exception as e:
+                log.warning("PATCH user-status failed: %s", e)
+            return {"ok": True}
+
+        show_main_menu(chat_id)
+        return {"ok": True}
+
+    if text:
+        log_message(chat_id, text, "in", "user")
+
+    if text == "/uslugi":
+        show_uslugi(chat_id)
+        return {"ok": True}
+
+    if text == "/tarif":
+        show_tarif(chat_id)
+        return {"ok": True}
+
+    if text == "/info":
+        show_info(chat_id)
+        return {"ok": True}
+
+    if text == "/help":
+        show_help(chat_id)
+        return {"ok": True}
+
+    if text == "/cancel":
+        session["state"] = WAIT_CAR
+        reset_draft(session)
+        reset_payment(session)
+        show_main_menu(chat_id)
+        return {"ok": True}
+
+    if state == WAIT_EMAIL and text:
+        handle_email_input(chat_id, text.strip())
+        return {"ok": True}
+
+    if state == WAIT_RADIUS1 and text:
+        value = text.strip()
+        if not is_valid_radius(value):
+            send_message(chat_id, "Укажи текущий размер диска только двумя цифрами. Например: 18")
+            return {"ok": True}
+        session["draft"]["radius1"] = value
+        session["state"] = WAIT_RADIUS2
+        send_message(chat_id, TEXT_RADIUS2_PROMPT, reply_markup=prompt_back_inline_keyboard())
+        return {"ok": True}
+
+    if state == WAIT_RADIUS2 and text:
+        value = text.strip()
+        if not is_valid_radius(value):
+            send_message(chat_id, "Укажи желаемый размер диска только двумя цифрами. Например: 20")
+            return {"ok": True}
+        session["draft"]["radius2"] = value
+        finish_resize_confirm(chat_id)
+        return {"ok": True}
+
+    if "photo" in message and message["photo"]:
+        best_photo = message["photo"][-1]
+        file_id = best_photo["file_id"]
+
+        try:
+            if state == WAIT_CAR:
+                handle_car_photo(chat_id, from_user, file_id)
+            elif state == WAIT_WHEEL:
+                handle_wheel_photo(chat_id, from_user, file_id)
+            elif state == WAIT_CONFIRM:
+                send_message(chat_id, "Используй кнопку подтверждения под сообщением.")
+            elif state in {WAIT_RADIUS1, WAIT_RADIUS2}:
+                send_message(chat_id, "Сейчас я жду текстовый ввод или кнопку из сообщения выше.")
+            else:
+                show_main_menu(chat_id)
+        except Exception as e:
+            log.exception("Photo handling failed")
+            send_message(chat_id, f"Ошибка при обработке фото: {e}")
+
+        return {"ok": True}
+
+    show_main_menu(chat_id)
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    log.info("Starting bot on port %s", PORT)
+    log.info("INTERNAL_API_URL=%s", INTERNAL_API_URL)
+    log.info("PAYMENTS_API_URL=%s", PAYMENTS_API_URL)
+    log.info("PROJECT_ID=%s", PROJECT_ID)
+    log.info("MAKE_WEBHOOK_URL exists=%s", bool(MAKE_WEBHOOK_URL))
+    log.info("CAR_PROMPT_IMAGE exists=%s path=%s", os.path.exists(CAR_PROMPT_IMAGE), CAR_PROMPT_IMAGE)
+    log.info("DISK_PROMPT_IMAGE exists=%s path=%s", os.path.exists(DISK_PROMPT_IMAGE), DISK_PROMPT_IMAGE)
+    log.info("RESIZE_PROMPT_IMAGE exists=%s path=%s", os.path.exists(RESIZE_PROMPT_IMAGE), RESIZE_PROMPT_IMAGE)
+
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
